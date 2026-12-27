@@ -1,2 +1,13 @@
 # Ignorar arquivos de dados sensíveis
 secrets.h
+server/alarme/alarme.env
+server/.env
+
+# Dados gerados pelo Mosquitto (senhas, persistência e logs)
+server/mosquitto/auth/
+server/mosquitto/data/
+server/mosquitto/log/
+
+.DS_Store
+
+__pycache__/

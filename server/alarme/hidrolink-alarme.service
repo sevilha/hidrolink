@@ -1,20 +1,27 @@
 [Unit]
 Description=Hidrolink - Servico de Alarme Sonoro do Orange Pi (Buzzer)
-After=network.target docker.service
+After=network-online.target docker.service
+Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
 WorkingDirectory=/opt/hidrolink/server/alarme
-ExecStart=/usr/bin/python3 /opt/hidrolink/server/alarme/alarme_buzzer.py
+ExecStart=/usr/bin/python3 -u /opt/hidrolink/server/alarme/alarme_buzzer.py
 Restart=always
 RestartSec=5
 Environment=MQTT_BROKER=localhost
 Environment=MQTT_PORT=1883
-Environment=MQTT_USER=admin
-Environment=MQTT_PASS=hidrolink_mqtt_pass
-Environment=BUZZER_PIN=2
+# GPIO do buzzer (chip + linha do libgpiod; descubra com `gpioinfo`).
+# Padrão: Orange Pi Zero / Zero LTS (H2+/H3), pino físico 3 = PA12 =
+# gpiochip0 linha 12. Outros modelos: veja server/alarme/README.md.
+Environment=BUZZER_CHIP=gpiochip0
+Environment=BUZZER_LINE=12
 Environment=BUZZER_ACTIVE_HIGH=true
+# Alarme se o transmissor parar de publicar por X segundos (0 desativa)
+Environment=TX_TIMEOUT_S=60
+# Usuário e senha do MQTT ficam fora do repositório (chmod 600):
+EnvironmentFile=/etc/hidrolink/alarme.env
 
 [Install]
 WantedBy=multi-user.target

@@ -1,0 +1,32 @@
+# ============================================================
+#  HIDROLINK - Controle de acesso (ACL) do Mosquitto
+# ============================================================
+# Cada componente tem um usuário próprio e só acessa os tópicos de que
+# precisa. Usuários sem bloco aqui não acessam nada.
+# Após editar: docker compose restart mosquitto
+
+# Transmissor (gateway LoRa + Wi-Fi na caixa d'água)
+user transmissor
+topic write hidrolink/telemetria
+topic write hidrolink/alerta
+topic write hidrolink/status
+topic read hidrolink/comando
+
+# Serviço de alarme sonoro no Orange Pi
+user alarme
+topic read hidrolink/alerta
+topic read hidrolink/telemetria
+topic read hidrolink/alarme/comando
+topic write hidrolink/alarme/status
+
+# Dashboard web (login feito no navegador)
+user dashboard
+topic read hidrolink/telemetria
+topic read hidrolink/status
+topic read hidrolink/alarme/status
+topic write hidrolink/comando
+topic write hidrolink/alarme/comando
+
+# Diagnóstico (mosquitto_sub / mosquitto_pub no terminal)
+user admin
+topic readwrite hidrolink/#
