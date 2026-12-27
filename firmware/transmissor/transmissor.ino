@@ -7,101 +7,34 @@
  */
 
 #include "config.h"
+#include "protocolo.h"
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <LoRa.h>
+#include <Preferences.h>
 #include <PubSubClient.h>
 #include <SPI.h>
 #include <WiFi.h>
 #include <Wire.h>
-#include "mbedtls/aes.h"
-#include "mbedtls/base64.h"
-
-// Função Auxiliar de Criptografia
-String encryptAES(String plaintext) {
-    mbedtls_aes_context aes;
-    mbedtls_aes_init(&aes);
-    mbedtls_aes_setkey_enc(&aes, (const unsigned char*)LORA_AES_KEY, 128);
-
-    int len = plaintext.length();
-    int pad = 16 - (len % 16);
-    int padded_len = len + pad;
-    unsigned char input[padded_len];
-    memcpy(input, plaintext.c_str(), len);
-    for (int i = len; i < padded_len; i++) input[i] = (unsigned char)pad;
-
-    unsigned char iv[16];
-    for (int i = 0; i < 16; i++) iv[i] = random(0, 256);
-    unsigned char iv_copy[16];
-    memcpy(iv_copy, iv, 16);
-
-    unsigned char output[padded_len];
-    mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, padded_len, iv, input, output);
-    mbedtls_aes_free(&aes);
-
-    int final_len = 16 + padded_len;
-    unsigned char final_output[final_len];
-    memcpy(final_output, iv_copy, 16);
-    memcpy(final_output + 16, output, padded_len);
-
-    size_t olen = 0;
-    mbedtls_base64_encode(NULL, 0, &olen, final_output, final_len);
-    unsigned char base64_out[olen];
-    mbedtls_base64_encode(base64_out, olen, &olen, final_output, final_len);
-
-    return String((char*)base64_out);
-}
-
-// Função Auxiliar de Descriptografia (Para receber o ACK)
-String decryptAES(String base64_input) {
-    size_t len = base64_input.length();
-    unsigned char decode_buf[len];
-    size_t decode_len = 0;
-    
-    int err = mbedtls_base64_decode(decode_buf, len, &decode_len, (const unsigned char*)base64_input.c_str(), len);
-    if (err != 0 || decode_len < 16) return "";
-
-    unsigned char iv[16];
-    memcpy(iv, decode_buf, 16);
-    
-    size_t cipher_len = decode_len - 16;
-    if (cipher_len % 16 != 0 || cipher_len == 0) return "";
-    
-    unsigned char cipher_buf[cipher_len];
-    memcpy(cipher_buf, decode_buf + 16, cipher_len);
-    
-    mbedtls_aes_context aes;
-    mbedtls_aes_init(&aes);
-    mbedtls_aes_setkey_dec(&aes, (const unsigned char*)LORA_AES_KEY, 128);
-    
-    unsigned char output[cipher_len];
-    mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, cipher_len, iv, cipher_buf, output);
-    mbedtls_aes_free(&aes);
-    
-    int pad = output[cipher_len - 1];
-    if (pad > 0 && pad <= 16) {
-        cipher_len -= pad;
-    } else {
-        return ""; // Padding inválido
-    }
-    
-    char final_str[cipher_len + 1];
-    memcpy(final_str, output, cipher_len);
-    final_str[cipher_len] = '\0';
-    
-    return String(final_str);
-}
 
 Adafruit_SSD1306 display(128, 64, &Wire, OLED_RST);
+Preferences prefs;
+
+// Anti-replay e nonce: 'bootId' é incrementado e salvo na NVS a cada
+// reinício; o contador de pacotes recomeça em cada boot. Os dois vão no nonce
+// do quadro GCM (ver protocolo.h). O RX exige (boot, seq) sempre crescente,
+// então um TX reiniciado continua sendo aceito.
+uint32_t bootId = 0;
 uint32_t contadorPacotes = 0;
 
 WiFiClient espClient;
 PubSubClient mqttClient(espClient);
 unsigned long lastSendTime = 0;
+unsigned long ultimaTentativaMqttMs = 0;
 
-// Estado do Comando Manual recebido via MQTT
-// 0 = Auto, 1 = Forçar ON, 2 = Forçar OFF
-int modo_manual = 0;
+// Modo de operação recebido via MQTT (MODO_AUTO / MODO_LIGAR / MODO_DESLIGAR).
+// Salvo na NVS: um FORÇAR OFF de manutenção continua valendo após reinício.
+int modo_manual = MODO_AUTO;
 
 // RESET de alertas travados (boia / nível estagnado / timeout).
 // Fica pendente e é reenviado em todo pacote até o RX confirmar com ACK.
@@ -111,33 +44,67 @@ bool resetPendente = false;
 bool boiaAcionada = false;
 bool boiaLeituraAnterior = false;
 unsigned long boiaMudancaMs = 0;
-bool forcarEnvio = false; // Envia imediatamente quando a boia muda de estado
+bool forcarEnvio = false; // Envia imediatamente (boia mudou / comando novo)
 
-// Estado reportado pelo Receptor no ACK ("ACK,<bomba>,<alerta>")
-bool bombaLigadaRX = false;
-String alertaAtual = "OK";  // OK | BOIA | ESTAGNADO | TIMEOUT | SENSOR
+// Estado reportado pelo Receptor no ACK
+bool rxConhecido = false;    // false até o 1º ACK e enquanto OFFLINE
+bool bombaLigadaRX = false;  // Só é válido se rxConhecido
+String alertaAtual = "";     // "" = desconhecido | OK | BOIA | ESTAGNADO |
+                             // TIMEOUT | SENSOR | OFFLINE
 String alertaPublicado = ""; // Último alerta publicado no MQTT
+unsigned long ultimoAckMs = 0;
+uint32_t falhasAck = 0;      // Pacotes seguidos sem ACK
+
+const char *nomeModo(int modo) {
+  switch (modo) {
+  case MODO_LIGAR:
+    return "ON";
+  case MODO_DESLIGAR:
+    return "OFF";
+  default:
+    return "AUTO";
+  }
+}
+
+const char *jsonBool(bool v) { return v ? "true" : "false"; }
 
 // Callback para mensagens recebidas do MQTT
 void mqttCallback(char *topic, byte *payload, unsigned int length) {
   String msg = "";
-  for (int i = 0; i < length; i++) {
+  for (unsigned int i = 0; i < length; i++) {
     msg += (char)payload[i];
   }
+  msg.trim();
 
-  if (String(topic) == "hidrolink/comando") {
-    if (msg == "AUTO")
-      modo_manual = 0;
-    else if (msg == "ON")
-      modo_manual = 1;
-    else if (msg == "OFF")
-      modo_manual = 2;
-    else if (msg == "RESET") {
-      resetPendente = true;
-      forcarEnvio = true;
-    }
-    Serial.println("[MQTT] Comando recebido: " + msg);
+  if (String(topic) != MQTT_TOPIC_COMANDO)
+    return;
+
+  Serial.println("[MQTT] Comando recebido: " + msg);
+
+  if (msg == "RESET") {
+    resetPendente = true;
+    forcarEnvio = true;
+    return;
   }
+
+  int novoModo;
+  if (msg == "AUTO")
+    novoModo = MODO_AUTO;
+  else if (msg == "ON")
+    novoModo = MODO_LIGAR;
+  else if (msg == "OFF")
+    novoModo = MODO_DESLIGAR;
+  else {
+    Serial.println("[MQTT] Comando desconhecido ignorado.");
+    return;
+  }
+
+  if (novoModo != modo_manual) {
+    modo_manual = novoModo;
+    prefs.putUChar("modo", (uint8_t)modo_manual);
+  }
+  // Repassa ao RX e confirma no MQTT (campo "modo" da telemetria) na hora.
+  forcarEnvio = true;
 }
 
 // ------------------------------------------------------------
@@ -170,14 +137,16 @@ void atualizarBoia() {
 //  Publicação do alerta (retido) para o alarme sonoro no Orange Pi
 // ------------------------------------------------------------
 void publicarAlertaSeMudou(float nivelPct) {
-  if (!mqttClient.connected() || alertaAtual == alertaPublicado)
+  // Enquanto o estado do RX é desconhecido (boot sem ACK ainda), não publica:
+  // evita sobrescrever um alerta retido real com "OK".
+  if (!mqttClient.connected() || alertaAtual.length() == 0 ||
+      alertaAtual == alertaPublicado)
     return;
 
   bool ativo = (alertaAtual != "OK");
   String payload = "{\"codigo\":\"" + alertaAtual + "\",\"ativo\":" +
-                   String(ativo ? "true" : "false") +
-                   ",\"nivel\":" + String(nivelPct, 1) + ",\"boia\":" +
-                   String(boiaAcionada ? "true" : "false") + "}";
+                   jsonBool(ativo) + ",\"nivel\":" + String(nivelPct, 1) +
+                   ",\"boia\":" + jsonBool(boiaAcionada) + "}";
 
   if (mqttClient.publish(MQTT_TOPIC_ALERTA, payload.c_str(), true)) {
     alertaPublicado = alertaAtual;
@@ -214,11 +183,11 @@ float lerDistanciaCM() {
 
     long duracao = pulseIn(PINO_ECHO, HIGH, 30000UL); // Timeout de 30ms (~5m)
     leituras[i] = (duracao == 0) ? -1.0 : (duracao * 0.0343) / 2.0;
-    
+
     Serial.print("[Sensor] Leitura "); Serial.print(i);
     Serial.print(": duracao="); Serial.print(duracao);
     Serial.print(" us -> dist="); Serial.print(leituras[i]); Serial.println(" cm");
-    
+
     delay(60);
   }
 
@@ -241,15 +210,10 @@ float lerDistanciaCM() {
 //  Leitura da Tensão da Bateria 18650 (Divisor interno pino 35)
 // ------------------------------------------------------------
 float lerBateriaV() {
-#if 0 // Usando leitura real da bateria
-  // Bateria fixa em 4.0V
-  return 4.0;
-#else
   int leitura = analogRead(PINO_BAT_ADC);
   // Fator de ajuste para divisor de tensão de 100K/100K da placa TTGO
   float tensao = (leitura / 4095.0) * 2.0 * 3.3 * 1.1;
   return tensao;
-#endif
 }
 
 // ------------------------------------------------------------
@@ -262,13 +226,18 @@ void atualizarOLED(float distancia, float nivelPct, float litros,
 
   display.setTextSize(1);
   display.setCursor(0, 0);
-  display.println("HIDROLINK - TX");
+  display.print("HIDROLINK - TX ");
+  display.println(nomeModo(modo_manual));
   display.drawLine(0, 10, 128, 10, SSD1306_WHITE);
 
   if (erroSensor) {
-    display.setTextSize(1.2);
+    display.setTextSize(1);
     display.setCursor(0, 20);
-    display.println("[ERRO]: SENSOR FALHOU!");
+    display.println("[ERRO] SENSOR FALHOU");
+    display.setCursor(0, 32);
+    display.print("Leitura: ");
+    display.print(distancia, 1);
+    display.println(" cm");
   } else {
     display.setTextSize(2);
     display.setCursor(0, 16);
@@ -288,9 +257,13 @@ void atualizarOLED(float distancia, float nivelPct, float litros,
   }
 
   display.setCursor(0, 56);
-  if (alertaAtual != "OK") {
+  if (alertaAtual.length() > 0 && alertaAtual != "OK") {
     display.print("ALERTA: ");
     display.print(alertaAtual);
+  } else if (falhasAck > 0) {
+    display.print("Sem ACK do RX (");
+    display.print(falhasAck);
+    display.print(")");
   } else {
     display.print("Pkt #");
     display.print(contadorPacotes);
@@ -301,24 +274,13 @@ void atualizarOLED(float distancia, float nivelPct, float litros,
   display.display();
 }
 
-void atualizarOLEDStatusLoRa(bool loraOffline) {
-  if (loraOffline) {
-    display.fillRect(0, 48, 128, 16, SSD1306_BLACK); // Apaga a parte inferior
-    display.setTextSize(1);
-    display.setCursor(0, 48);
-    display.println("[ERRO] LORA OFFLINE");
-    display.setCursor(0, 56);
-    display.println("Receptor nao responde");
-    display.display();
-  }
-}
-
 void setupWiFi() {
   delay(10);
   Serial.println();
   Serial.print("[WiFi] Conectando a ");
   Serial.println(WIFI_SSID);
 
+  WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   int tentativas = 0;
@@ -333,31 +295,83 @@ void setupWiFi() {
     Serial.print("[WiFi] IP: ");
     Serial.println(WiFi.localIP());
   } else {
-    Serial.println("\n[WiFi] Falha ao conectar (Timeout).");
+    Serial.println("\n[WiFi] Falha ao conectar (Timeout). O LoRa segue operando.");
   }
 }
 
+// Tenta reconectar ao broker no máximo a cada MQTT_RECONEXAO_MS. Cada
+// tentativa bloqueia por alguns segundos se o broker estiver fora do ar,
+// por isso o intervalo: o ciclo LoRa não pode ficar refém do MQTT.
 void reconnectMQTT() {
-  if (WiFi.status() != WL_CONNECTED)
+  if (WiFi.status() != WL_CONNECTED || mqttClient.connected())
     return;
 
-  // Tenta reconectar (não bloqueante para não travar o LoRa)
-  if (!mqttClient.connected()) {
-    Serial.print("[MQTT] Tentando conexao com broker... ");
-    if (mqttClient.connect(MQTT_CLIENT_ID, MQTT_USER, MQTT_PASSWORD)) {
-      Serial.println("Conectado!");
-      mqttClient.subscribe("hidrolink/comando"); // Assina comandos do Dashboard
-    } else {
-      Serial.print("Falha, rc=");
-      Serial.print(mqttClient.state());
-      Serial.println(" (Tentará novamente no próximo loop)");
-    }
+  unsigned long agora = millis();
+  if (ultimaTentativaMqttMs != 0 &&
+      agora - ultimaTentativaMqttMs < MQTT_RECONEXAO_MS)
+    return;
+  ultimaTentativaMqttMs = agora;
+
+  Serial.print("[MQTT] Tentando conexao com broker... ");
+  // LWT: se o TX cair, o broker publica "offline" (retido) em hidrolink/status
+  if (mqttClient.connect(MQTT_CLIENT_ID, MQTT_USER, MQTT_PASSWORD,
+                         MQTT_TOPIC_STATUS, 1, true, "offline")) {
+    Serial.println("Conectado!");
+    mqttClient.publish(MQTT_TOPIC_STATUS, "online", true);
+    mqttClient.subscribe(MQTT_TOPIC_COMANDO, 1); // Assina comandos do Dashboard
+    alertaPublicado = ""; // Republica o alerta retido atual
+  } else {
+    Serial.print("Falha, rc=");
+    Serial.print(mqttClient.state());
+    Serial.println(" (rc=4/5: usuário/senha ou ACL do Mosquitto)");
   }
+}
+
+// Valida o ACK do RX (quadro GCM, texto "ACK,<boot TX>,<seq TX>,<bomba>,<alerta>").
+// Só aceita ACK autenticado que ecoa o pacote recém-enviado (descarta replays).
+bool processarAck(const uint8_t *quadro, size_t len, bool enviouReset) {
+  String dec;
+  uint32_t rxBoot, rxSeq;
+  ResultadoQuadro r =
+      abrirQuadro(quadro, len, LORA_DIR_RX_PARA_TX, dec, rxBoot, rxSeq);
+  if (r != QUADRO_OK) {
+    Serial.printf("[TX] Resposta LoRa rejeitada: %s.\n", descreverResultado(r));
+    return false;
+  }
+
+  String c[5];
+  if (dividirCSV(dec, c, 5) != 5 || c[0] != "ACK")
+    return false;
+  if (strtoul(c[1].c_str(), NULL, 10) != bootId ||
+      strtoul(c[2].c_str(), NULL, 10) != contadorPacotes) {
+    Serial.println("[TX] ACK ignorado (não corresponde ao pacote atual).");
+    return false;
+  }
+
+  bombaLigadaRX = c[3].toInt() == 1;
+  alertaAtual = c[4];
+  rxConhecido = true;
+  ultimoAckMs = millis();
+  falhasAck = 0;
+  if (enviouReset)
+    resetPendente = false; // RX processou o RESET antes de responder
+  Serial.println("[TX] ACK recebido do RX: " + dec);
+  return true;
 }
 
 void setup() {
   Serial.begin(115200);
   delay(500);
+
+  // Contador de boot (anti-replay) e modo de operação persistidos na NVS
+  prefs.begin("hidrolink", false);
+  bootId = prefs.getUInt("boot", 0) + 1;
+  prefs.putUInt("boot", bootId);
+  modo_manual = prefs.getUChar("modo", MODO_AUTO);
+  if (modo_manual > MODO_DESLIGAR)
+    modo_manual = MODO_AUTO;
+  Serial.printf("[TX] Boot #%lu, modo %s.\n", (unsigned long)bootId,
+                nomeModo(modo_manual));
 
   pinMode(PINO_TRIG, OUTPUT);
   pinMode(PINO_ECHO, INPUT);
@@ -407,22 +421,23 @@ void setup() {
   }
 
   LoRa.setSyncWord(LORA_SYNC_WORD);
-  LoRa.setSpreadingFactor(9); // Equilíbrio alcance vs consumo
-  LoRa.setSignalBandwidth(125E3);
-  LoRa.setTxPower(20); // 20 dBm (Potência Máxima)
+  LoRa.setSpreadingFactor(LORA_SPREADING_FACTOR);
+  LoRa.setSignalBandwidth(LORA_BANDWIDTH);
+  LoRa.setTxPower(LORA_TX_POWER_DBM);
 
   setupWiFi();
   mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
   mqttClient.setCallback(mqttCallback);
+  mqttClient.setBufferSize(512); // Telemetria JSON ~200 bytes + tópico
+  mqttClient.setSocketTimeout(3);
 
+  ultimoAckMs = millis(); // Referência para detectar RX OFFLINE
   Serial.println("[HIDROLINK] - TX (Gateway) pronto.");
 }
 
 void loop() {
   if (WiFi.status() == WL_CONNECTED) {
-    if (!mqttClient.connected()) {
-      reconnectMQTT();
-    }
+    reconnectMQTT();
     mqttClient.loop();
   }
 
@@ -436,8 +451,9 @@ void loop() {
     forcarEnvio = false;
 
     float distancia = lerDistanciaCM();
-    bool erroSensor =
-        (distancia < 0.0 || distancia > (TANQUE_ALTURA_CM + 50.0));
+    // Leitura negativa (sem eco), dentro da zona cega ou além do fundo = erro
+    bool erroSensor = (distancia < SENSOR_ZONA_CEGA_CM ||
+                       distancia > (TANQUE_ALTURA_CM + 50.0));
 
     float nivelPct = 0.0;
     float litros = 0.0;
@@ -459,67 +475,71 @@ void loop() {
     contadorPacotes++;
     bool enviouReset = resetPendente;
 
-    // Formato do pacote telemetry CSV:
-    // "distancia,nivel,litros,bateria,contador,erro,modo_manual,boia,reset"
+    // Texto do pacote (ver PROTOCOLO_VERSAO em config.h); boot e seq vão no
+    // nonce do quadro: "distancia,nivel,litros,bateria,erro,modo,boia,reset"
     String pacote = String(distancia, 1) + "," + String(nivelPct, 1) + "," +
                     String(litros, 0) + "," + String(bateria, 2) + "," +
-                    String(contadorPacotes) + "," + String(erroSensor ? 1 : 0) +
-                    "," + String(modo_manual) + "," +
-                    String(boiaAcionada ? 1 : 0) + "," +
+                    String(erroSensor ? 1 : 0) + "," + String(modo_manual) +
+                    "," + String(boiaAcionada ? 1 : 0) + "," +
                     String(enviouReset ? 1 : 0);
 
-    // Envio via LoRa (Para o Receptor na bomba)
-    String pacoteCriptografado = encryptAES(pacote);
-    LoRa.beginPacket();
-    LoRa.print(pacoteCriptografado);
-    LoRa.endPacket();
-    Serial.println("[TX Envio #" + String(contadorPacotes) + "]: " + pacote);
-    Serial.println(" -> Criptografado: " + pacoteCriptografado);
+    // Envio via LoRa (Para o Receptor na bomba), cifrado e autenticado
+    uint8_t quadro[LORA_QUADRO_MAX];
+    size_t tamanho = selarQuadro(pacote, LORA_DIR_TX_PARA_RX, bootId,
+                                 contadorPacotes, quadro, sizeof quadro);
+    if (tamanho > 0) {
+      enviarQuadroLoRa(quadro, tamanho);
+      Serial.println("[TX Envio #" + String(contadorPacotes) + "]: " + pacote);
+    } else {
+      Serial.println("[TX ERRO] Falha ao cifrar o pacote.");
+    }
 
-    // Espera pelo ACK ("ACK,<bomba 0/1>,<alerta>")
+    // Espera pelo ACK do RX referente a ESTE pacote
     unsigned long tempoEspera = millis();
-    bool loraOffline = true;
-    while (millis() - tempoEspera < 2000) {
-      int packetSize = LoRa.parsePacket();
-      if (packetSize) {
-        String msg = "";
-        while (LoRa.available()) {
-          msg += (char)LoRa.read();
-        }
-        String dec = decryptAES(msg);
-        if (dec.startsWith("ACK")) {
-          loraOffline = false;
-          int c1 = dec.indexOf(',');
-          int c2 = dec.indexOf(',', c1 + 1);
-          if (c1 > 0 && c2 > c1) {
-            bombaLigadaRX = dec.substring(c1 + 1, c2).toInt() == 1;
-            alertaAtual = dec.substring(c2 + 1);
-          }
-          if (enviouReset)
-            resetPendente = false; // RX processou o RESET antes de responder
-          Serial.println("[TX] ACK recebido do RX: " + dec);
-          break;
-        }
+    bool ackRecebido = false;
+    while (tamanho > 0 && millis() - tempoEspera < ACK_TIMEOUT_MS) {
+      uint8_t resposta[LORA_QUADRO_MAX];
+      size_t n = lerQuadroLoRa(resposta, sizeof resposta);
+      if (n > 0 && processarAck(resposta, n, enviouReset)) {
+        ackRecebido = true;
+        break;
       }
       delay(10);
     }
 
-    if (loraOffline) {
-      Serial.println("[TX ERRO] ACK não recebido. Receptor offline ou fora de alcance.");
+    if (!ackRecebido) {
+      falhasAck++;
+      Serial.printf("[TX ERRO] ACK não recebido (%lu seguidos).\n",
+                    (unsigned long)falhasAck);
+      // Sem ACK pelo mesmo tempo que o RX usa para desligar a bomba: o estado
+      // real do RX passa a ser desconhecido e o alarme precisa saber.
+      if (millis() - ultimoAckMs > TIMEOUT_LORA_DESLIGA_MS &&
+          alertaAtual != "OFFLINE") {
+        alertaAtual = "OFFLINE";
+        rxConhecido = false;
+        Serial.println("[TX] Sem ACK há mais de 45s: receptor OFFLINE.");
+      }
     }
+    bool loraOffline = (alertaAtual == "OFFLINE");
 
-    // Envio via MQTT (Para o Orange Pi NestJS) se conectado
+    // Envio via MQTT (Para o Orange Pi: Dashboard e alarme) se conectado
     if (mqttClient.connected()) {
-      // Para o MQTT, enviaremos um JSON estruturado
-      String payloadMQTT = "{\"distancia\":" + String(distancia, 1) +
-                           ",\"nivel\":" + String(nivelPct, 1) +
-                           ",\"litros\":" + String(litros, 0) +
-                           ",\"bateria\":" + String(bateria, 2) + ",\"erro\":" +
-                           String(erroSensor ? "true" : "false") + ",\"lora_offline\":" +
-                           String(loraOffline ? "true" : "false") +
-                           ",\"boia\":" + String(boiaAcionada ? "true" : "false") +
-                           ",\"bomba\":" + String(bombaLigadaRX ? "true" : "false") +
-                           ",\"alerta\":\"" + alertaAtual + "\"}";
+      String alertaJson = "null"; // null = estado do RX ainda desconhecido
+      if (alertaAtual.length() > 0)
+        alertaJson = "\"" + alertaAtual + "\"";
+
+      String payloadMQTT =
+          "{\"distancia\":" + String(distancia, 1) +
+          ",\"nivel\":" + String(nivelPct, 1) +
+          ",\"litros\":" + String(litros, 0) +
+          ",\"bateria\":" + String(bateria, 2) +
+          ",\"erro\":" + jsonBool(erroSensor) +
+          ",\"lora_offline\":" + jsonBool(loraOffline) +
+          ",\"falhas_ack\":" + String(falhasAck) +
+          ",\"boia\":" + jsonBool(boiaAcionada) +
+          ",\"bomba\":" + (rxConhecido ? jsonBool(bombaLigadaRX) : "null") +
+          ",\"alerta\":" + alertaJson +
+          ",\"modo\":\"" + nomeModo(modo_manual) + "\"}";
 
       if (mqttClient.publish(MQTT_TOPIC_TELEMETRY, payloadMQTT.c_str())) {
         Serial.println("[MQTT] Telemetria publicada.");
@@ -530,8 +550,5 @@ void loop() {
     publicarAlertaSeMudou(nivelPct);
 
     atualizarOLED(distancia, nivelPct, litros, erroSensor);
-    if (loraOffline) {
-      atualizarOLEDStatusLoRa(true);
-    }
   }
 }

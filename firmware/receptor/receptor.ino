@@ -7,127 +7,92 @@
  */
 
 #include "config.h"
+#include "protocolo.h"
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <LoRa.h>
+#include <Preferences.h>
 #include <SPI.h>
 #include <Wire.h>
-#include "mbedtls/aes.h"
-#include "mbedtls/base64.h"
-
-// Função Auxiliar de Descriptografia
-String decryptAES(String base64_input) {
-    size_t len = base64_input.length();
-    unsigned char decode_buf[len];
-    size_t decode_len = 0;
-    
-    int err = mbedtls_base64_decode(decode_buf, len, &decode_len, (const unsigned char*)base64_input.c_str(), len);
-    if (err != 0 || decode_len < 16) return "";
-
-    unsigned char iv[16];
-    memcpy(iv, decode_buf, 16);
-    
-    size_t cipher_len = decode_len - 16;
-    if (cipher_len % 16 != 0 || cipher_len == 0) return "";
-    
-    unsigned char cipher_buf[cipher_len];
-    memcpy(cipher_buf, decode_buf + 16, cipher_len);
-    
-    mbedtls_aes_context aes;
-    mbedtls_aes_init(&aes);
-    mbedtls_aes_setkey_dec(&aes, (const unsigned char*)LORA_AES_KEY, 128);
-    
-    unsigned char output[cipher_len];
-    mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_DECRYPT, cipher_len, iv, cipher_buf, output);
-    mbedtls_aes_free(&aes);
-    
-    int pad = output[cipher_len - 1];
-    if (pad > 0 && pad <= 16) {
-        cipher_len -= pad;
-    } else {
-        return ""; // Padding inválido
-    }
-    
-    char final_str[cipher_len + 1];
-    memcpy(final_str, output, cipher_len);
-    final_str[cipher_len] = '\0';
-    
-    return String(final_str);
-}
-
-// Função Auxiliar de Criptografia (Para enviar o ACK)
-String encryptAES(String plaintext) {
-    mbedtls_aes_context aes;
-    mbedtls_aes_init(&aes);
-    mbedtls_aes_setkey_enc(&aes, (const unsigned char*)LORA_AES_KEY, 128);
-
-    int len = plaintext.length();
-    int pad = 16 - (len % 16);
-    int padded_len = len + pad;
-    unsigned char input[padded_len];
-    memcpy(input, plaintext.c_str(), len);
-    for (int i = len; i < padded_len; i++) input[i] = (unsigned char)pad;
-
-    unsigned char iv[16];
-    for (int i = 0; i < 16; i++) iv[i] = random(0, 256);
-    unsigned char iv_copy[16];
-    memcpy(iv_copy, iv, 16);
-
-    unsigned char output[padded_len];
-    mbedtls_aes_crypt_cbc(&aes, MBEDTLS_AES_ENCRYPT, padded_len, iv, input, output);
-    mbedtls_aes_free(&aes);
-
-    int final_len = 16 + padded_len;
-    unsigned char final_output[final_len];
-    memcpy(final_output, iv_copy, 16);
-    memcpy(final_output + 16, output, padded_len);
-
-    size_t olen = 0;
-    mbedtls_base64_encode(NULL, 0, &olen, final_output, final_len);
-    unsigned char base64_out[olen];
-    mbedtls_base64_encode(base64_out, olen, &olen, final_output, final_len);
-
-    return String((char*)base64_out);
-}
 
 Adafruit_SSD1306 display(128, 64, &Wire, OLED_RST);
+Preferences prefs;
 
 // ------------------------------------------------------------
-//  Estados da Máquina de Controle da Bomba
+//  Estado da Bomba e Travas de Segurança
 // ------------------------------------------------------------
-enum EstadoBomba {
-  BOMBA_DESLIGADA,
-  BOMBA_LIGADA,
-  ALERTA_OFFLINE,
-  ALERTA_ERRO_SENSOR,
-  ALERTA_POCO_SECO,
-  ALERTA_BOIA,
-  ALERTA_ESTAGNADO,
-  PAUSA_ANTI_CICLO
-};
+// Estado operacional (o que a automação está fazendo agora).
+enum EstadoBomba { BOMBA_DESLIGADA, BOMBA_LIGADA, PAUSA_ANTI_CICLO };
+
+// Trava de segurança: só é liberada por RESET no Dashboard. Fica separada
+// do estado operacional para que erro de sensor, perda de LoRa ou reinício
+// do receptor NÃO apaguem a trava (ela também é salva na NVS).
+enum Trava { TRAVA_NENHUMA, TRAVA_BOIA, TRAVA_ESTAGNADO, TRAVA_TEMPO_MAX };
 
 EstadoBomba g_estadoBomba = BOMBA_DESLIGADA;
+Trava g_trava = TRAVA_NENHUMA;
 
 // Dados de Telemetria Recebidos do Transmissor
 float g_distancia = 0.0;
 float g_nivelPct = 0.0;
 float g_litros = 0.0;
 float g_bateria = 0.0;
-uint32_t g_contador = 0;
 bool g_erroSensor = false;
-int g_modoManual = 0;
+int g_modoManual = MODO_AUTO;
 bool g_boiaAcionada = false;
 int g_rssi = 0;
 float g_snr = 0.0;
 
+// Anti-replay: último (boot, seq) aceito do TX. O TX incrementa 'boot' a cada
+// reinício (salvo na NVS dele), então um TX reiniciado continua sendo aceito.
+// O par também é salvo na NVS a cada RX_SALVAR_SEQ_A_CADA pacotes, para que um
+// reinício do RX não reabra a porta para replays de pacotes antigos.
+uint32_t g_boot = 0;
+uint32_t g_seq = 0;
+bool g_temReferencia = false; // Já existe um (boot, seq) de referência
+uint32_t g_seqSalvo = 0;      // Último seq gravado na NVS
+
+// Nonce dos ACKs: boot do próprio RX (salvo na NVS) + contador de ACKs
+uint32_t g_rxBoot = 0;
+uint32_t g_ackSeq = 0;
+
 // Temporizadores de Controle e Segurança
 unsigned long g_ultimoPacoteMs = 0;
 unsigned long g_inicioBombaLigadaMs = 0;
-unsigned long g_ultimoDesligamentoMs = 0;
+unsigned long g_ultimoDesligamentoMs = 0; // 0 = boot: aplica pausa anti-ciclo ao ligar
 float g_ultimoNivelRef = 0.0;
 unsigned long g_ultimoCheckVariacaoMs = 0;
 bool g_primeiroPacote = false;
 bool g_bombaRelatadaOn = false;
+
+const char *codigoTrava(Trava t) {
+  switch (t) {
+  case TRAVA_BOIA:
+    return "BOIA";
+  case TRAVA_ESTAGNADO:
+    return "ESTAGNADO";
+  case TRAVA_TEMPO_MAX:
+    return "TIMEOUT";
+  default:
+    return "";
+  }
+}
+
+bool linkLoRaAtivo() {
+  return g_primeiroPacote &&
+         (millis() - g_ultimoPacoteMs <= TIMEOUT_LORA_DESLIGA_MS);
+}
+
+// Código de alerta enviado ao TX no ACK (prioridade: trava > sensor > OK).
+// "OFFLINE" não é enviado aqui: se o RX está respondendo, o link está ativo.
+// Quem detecta a perda de comunicação é o TX (sem ACK por 45s).
+String codigoAlerta() {
+  if (g_trava != TRAVA_NENHUMA)
+    return codigoTrava(g_trava);
+  if (g_erroSensor)
+    return "SENSOR";
+  return "OK";
+}
 
 // ------------------------------------------------------------
 //  Acionamento Físico do Relé com suporte a Lógica Invertida
@@ -136,6 +101,44 @@ void acionarRele(bool ligar) {
   g_bombaRelatadaOn = ligar;
   bool sinalPino = RELE_LOGICA_INVERSA ? !ligar : ligar;
   digitalWrite(PINO_RELE_BOMBA, sinalPino ? HIGH : LOW);
+}
+
+void desligarBomba(unsigned long agora) {
+  if (g_bombaRelatadaOn) {
+    acionarRele(false);
+    g_ultimoDesligamentoMs = agora;
+  }
+  g_estadoBomba = BOMBA_DESLIGADA;
+}
+
+// Liga a bomba respeitando a pausa anti-ciclo (vale para AUTO e FORÇAR ON).
+void ligarBomba(unsigned long agora, const char *motivo) {
+  if (agora - g_ultimoDesligamentoMs < TEMPO_MIN_PAUSA_BOMBA_MS) {
+    if (g_estadoBomba != PAUSA_ANTI_CICLO)
+      Serial.println("[ANTI-CICLO] Aguardando pausa mínima antes de ligar a bomba.");
+    g_estadoBomba = PAUSA_ANTI_CICLO;
+    return;
+  }
+  acionarRele(true);
+  g_inicioBombaLigadaMs = agora;
+  g_ultimoNivelRef = g_nivelPct;
+  g_ultimoCheckVariacaoMs = agora;
+  g_estadoBomba = BOMBA_LIGADA;
+  Serial.println(motivo);
+}
+
+void salvarTrava() { prefs.putUChar("trava", (uint8_t)g_trava); }
+
+// Desliga a bomba e trava. Mantém a PRIMEIRA causa até o RESET.
+void travar(Trava t, unsigned long agora, const char *motivo) {
+  desligarBomba(agora);
+  if (g_trava == TRAVA_NENHUMA) {
+    g_trava = t;
+    salvarTrava();
+    Serial.printf("[ALERTA CRÍTICO] %s. Bomba DESLIGADA e TRAVADA até RESET "
+                  "pelo Dashboard!\n",
+                  motivo);
+  }
 }
 
 // ------------------------------------------------------------
@@ -171,40 +174,43 @@ void atualizarTela(bool online) {
     display.setCursor(0, 25);
     display.println("Aguardando conexao");
     display.println("com transmissor...");
+    if (g_trava != TRAVA_NENHUMA) {
+      display.print("TRAVA: ");
+      display.println(codigoTrava(g_trava));
+    }
     display.display();
     return;
   }
 
-  // Linha de Status da Bomba
+  // Linha de Status da Bomba (máx. 14 caracteres após "Bomba: ")
   display.setTextSize(1);
   display.setCursor(0, 14);
   display.print("Bomba: ");
 
-  switch (g_estadoBomba) {
-  case BOMBA_LIGADA:
-    display.println("[ LIGADA ]");
-    break;
-  case BOMBA_DESLIGADA:
-    display.println("[ DESLIGADA ]");
-    break;
-  case PAUSA_ANTI_CICLO:
-    display.println("[ PAUSA ]");
-    break;
-  case ALERTA_OFFLINE:
+  if (!online) {
     display.println("[! OFFLINE !]");
-    break;
-  case ALERTA_ERRO_SENSOR:
-    display.println("[! ERR SENSOR !]");
-    break;
-  case ALERTA_POCO_SECO:
-    display.println("[! TIMEOUT !]");
-    break;
-  case ALERTA_BOIA:
+  } else if (g_trava == TRAVA_BOIA) {
     display.println("[! BOIA !]");
-    break;
-  case ALERTA_ESTAGNADO:
-    display.println("[! ESTAGNADO !]");
-    break;
+  } else if (g_trava == TRAVA_ESTAGNADO) {
+    display.println("[!ESTAGNADO!]");
+  } else if (g_trava == TRAVA_TEMPO_MAX) {
+    display.println("[!TEMPO MAX!]");
+  } else if (g_erroSensor) {
+    display.println("[! SENSOR !]");
+  } else if (g_boiaAcionada) {
+    display.println("[ BOIA CHEIA ]");
+  } else {
+    switch (g_estadoBomba) {
+    case BOMBA_LIGADA:
+      display.println("[ LIGADA ]");
+      break;
+    case PAUSA_ANTI_CICLO:
+      display.println("[ PAUSA ]");
+      break;
+    default:
+      display.println("[ DESLIGADA ]");
+      break;
+    }
   }
 
   // Nível e Volume
@@ -237,240 +243,201 @@ void executarControleBomba();
 // ------------------------------------------------------------
 //  Processamento do Pacote Telemetria Recebido via LoRa
 // ------------------------------------------------------------
-void processarPacote(String pacoteBase64) {
-  String pacote = decryptAES(pacoteBase64);
-  if (pacote == "") {
-      Serial.println("[SEGURANÇA] Pacote rejeitado! (Falha na descriptografia / Chave incorreta)");
-      return;
+#define CAMPOS_PACOTE 8
+
+// Grava (boot, seq) num único valor de 64 bits (escrita atômica na NVS).
+void salvarReferenciaAntiReplay(bool bootMudou) {
+  if (!bootMudou && g_seq - g_seqSalvo < RX_SALVAR_SEQ_A_CADA)
+    return;
+  prefs.putULong64("ult_ref", ((uint64_t)g_boot << 32) | g_seq);
+  g_seqSalvo = g_seq;
+}
+
+void processarQuadro(const uint8_t *quadro, size_t len) {
+  String pacote;
+  uint32_t boot, seq;
+  ResultadoQuadro r =
+      abrirQuadro(quadro, len, LORA_DIR_TX_PARA_RX, pacote, boot, seq);
+  if (r != QUADRO_OK) {
+    Serial.printf("[SEGURANÇA] Pacote rejeitado: %s.\n", descreverResultado(r));
+    return;
   }
 
-  // Formato TX: "distancia,nivel,litros,bateria,contador,erro,modo_manual,boia,reset"
-  int idx[8];
-  int pos = 0, campo = 0;
-  for (int i = 0; i < pacote.length() && campo < 8; i++) {
-    if (pacote[i] == ',') {
-      idx[campo++] = i;
-    }
+  // Texto TX: "distancia,nivel,litros,bateria,erro,modo,boia,reset"
+  // (boot e seq vêm do nonce, autenticado pela tag GCM)
+  String c[CAMPOS_PACOTE];
+  if (dividirCSV(pacote, c, CAMPOS_PACOTE) != CAMPOS_PACOTE) {
+    Serial.println("[RX] Pacote com campos inesperados. Grave o firmware "
+                   "atual nas DUAS placas.");
+    return;
   }
-  if (campo < 8)
-    return; // Pacote malformado
 
-  uint32_t novo_contador = pacote.substring(idx[3] + 1, idx[4]).toInt();
-
-  // 1. CHECAGEM DE SEGURANÇA ANTI-REPLAY
-  if (g_primeiroPacote && novo_contador <= g_contador) {
-      Serial.printf("[SEGURANÇA] Pacote rejeitado! Contador antigo (%d <= %d). Possível ataque Replay!\n", novo_contador, g_contador);
-      return;
+  // 1. CHECAGEM DE SEGURANÇA ANTI-REPLAY: (boot, seq) estritamente crescente
+  if (g_temReferencia && (boot < g_boot || (boot == g_boot && seq <= g_seq))) {
+    Serial.printf("[SEGURANÇA] Pacote rejeitado! Contador antigo (boot %lu seq "
+                  "%lu <= boot %lu seq %lu). Possível ataque Replay!\n",
+                  (unsigned long)boot, (unsigned long)seq,
+                  (unsigned long)g_boot, (unsigned long)g_seq);
+    return;
   }
-  g_contador = novo_contador;
+  bool bootMudou = !g_temReferencia || boot != g_boot;
+  if (g_temReferencia && boot != g_boot) {
+    Serial.printf("[RX] Transmissor reiniciou (boot %lu -> %lu).\n",
+                  (unsigned long)g_boot, (unsigned long)boot);
+  }
+  g_boot = boot;
+  g_seq = seq;
+  g_temReferencia = true;
+  salvarReferenciaAntiReplay(bootMudou);
 
-  g_distancia = pacote.substring(0, idx[0]).toFloat();
-  g_nivelPct = pacote.substring(idx[0] + 1, idx[1]).toFloat();
-  g_litros = pacote.substring(idx[1] + 1, idx[2]).toFloat();
-  g_bateria = pacote.substring(idx[2] + 1, idx[3]).toFloat();
-  g_erroSensor = pacote.substring(idx[4] + 1, idx[5]).toInt() == 1;
-  g_modoManual = pacote.substring(idx[5] + 1, idx[6]).toInt();
-  g_boiaAcionada = pacote.substring(idx[6] + 1, idx[7]).toInt() == 1;
-  bool comandoReset = pacote.substring(idx[7] + 1).toInt() == 1;
+  g_distancia = c[0].toFloat();
+  g_nivelPct = c[1].toFloat();
+  g_litros = c[2].toFloat();
+  g_bateria = c[3].toFloat();
+  g_erroSensor = c[4].toInt() == 1;
+  g_modoManual = c[5].toInt();
+  g_boiaAcionada = c[6].toInt() == 1;
+  bool comandoReset = c[7].toInt() == 1;
 
   g_rssi = LoRa.packetRssi();
   g_snr = LoRa.packetSnr();
   g_ultimoPacoteMs = millis();
   g_primeiroPacote = true;
 
-  Serial.printf(
-      "[RX Recebido]: Dist=%.1fcm Nivel=%.1f%% Vol=%.0fL Bat=%.2fV Boia=%d Reset=%d RSSI=%d\n",
-      g_distancia, g_nivelPct, g_litros, g_bateria, g_boiaAcionada ? 1 : 0, comandoReset ? 1 : 0, g_rssi);
+  Serial.printf("[RX Recebido #%lu]: Dist=%.1fcm Nivel=%.1f%% Vol=%.0fL "
+                "Bat=%.2fV Modo=%d Boia=%d Reset=%d RSSI=%d\n",
+                (unsigned long)seq, g_distancia, g_nivelPct, g_litros,
+                g_bateria, g_modoManual, g_boiaAcionada ? 1 : 0,
+                comandoReset ? 1 : 0, g_rssi);
 
   // Tratamento do comando de RESET enviado pelo Dashboard/TX
-  if (comandoReset) {
-    if (g_estadoBomba == ALERTA_BOIA || g_estadoBomba == ALERTA_ESTAGNADO ||
-        g_estadoBomba == ALERTA_POCO_SECO) {
-      g_estadoBomba = BOMBA_DESLIGADA;
-      Serial.println("[RESET] Trava de alerta liberada com sucesso via Dashboard!");
-    }
+  if (comandoReset && g_trava != TRAVA_NENHUMA) {
+    Serial.printf("[RESET] Trava %s liberada via Dashboard.\n",
+                  codigoTrava(g_trava));
+    g_trava = TRAVA_NENHUMA;
+    salvarTrava();
   }
 
   // Executa controle de bomba antes de responder o ACK para devolver o estado real
   executarControleBomba();
 
-  // Monta código do alerta para o TX
-  String codAlerta = "OK";
-  if (g_estadoBomba == ALERTA_BOIA) codAlerta = "BOIA";
-  else if (g_estadoBomba == ALERTA_ESTAGNADO) codAlerta = "ESTAGNADO";
-  else if (g_estadoBomba == ALERTA_POCO_SECO) codAlerta = "TIMEOUT";
-  else if (g_estadoBomba == ALERTA_ERRO_SENSOR) codAlerta = "SENSOR";
-  else if (g_estadoBomba == ALERTA_OFFLINE) codAlerta = "OFFLINE";
-
-  // Envia ACK criptografado de volta para o transmissor ("ACK,<bomba 0/1>,<alerta>")
-  String ackPayload = "ACK," + String(g_bombaRelatadaOn ? 1 : 0) + "," + codAlerta;
-  String ackCriptografado = encryptAES(ackPayload);
-  LoRa.beginPacket();
-  LoRa.print(ackCriptografado);
-  LoRa.endPacket();
+  // ACK autenticado que ecoa o (boot, seq) do pacote, para o TX descartar ACKs
+  // atrasados ou repetidos: "ACK,<boot TX>,<seq TX>,<bomba 0/1>,<alerta>"
+  String ackPayload = "ACK," + String(boot) + "," + String(seq) + "," +
+                      String(g_bombaRelatadaOn ? 1 : 0) + "," + codigoAlerta();
+  uint8_t ack[LORA_QUADRO_MAX];
+  size_t n = selarQuadro(ackPayload, LORA_DIR_RX_PARA_TX, g_rxBoot, ++g_ackSeq,
+                         ack, sizeof ack);
+  if (n == 0) {
+    Serial.println("[RX ERRO] Falha ao cifrar o ACK.");
+    return;
+  }
+  enviarQuadroLoRa(ack, n);
   Serial.println("[RX] ACK enviado ao TX: " + ackPayload);
 }
 
 // ------------------------------------------------------------
 //  Lógica de Automação e Máquina de Estados da Bomba
 // ------------------------------------------------------------
+// Ordem de prioridade (a primeira condição que se aplica decide):
+//   1. Sem pacote LoRa há > 45s     -> desliga (transitório)
+//   2. Boia acionada                -> desliga SEMPRE; trava se o ultrassônico
+//                                      não confirma nível cheio
+//   3. Erro do sensor ultrassônico  -> desliga (transitório)
+//   4. Trava ativa                  -> desliga até RESET
+//   5. Bomba ligada: nível estagnado / tempo máximo -> trava
+//   6. FORÇAR OFF / FORÇAR ON (ON respeita anti-ciclo)
+//   7. Histerese automática
+// Os passos 1 e 3 nunca apagam uma trava: ela continua valendo quando o
+// sinal ou o sensor voltam.
 void executarControleBomba() {
   if (!g_primeiroPacote)
     return;
 
   unsigned long agora = millis();
-  bool semSinalLoRa = (agora - g_ultimoPacoteMs > TIMEOUT_LORA_DESLIGA_MS);
 
-  // 1. CHECAGEM DE SEGURANÇA SUPERIOR (Perda de Sinal LoRa)
-  if (semSinalLoRa) {
-    if (g_bombaRelatadaOn) {
-      acionarRele(false);
-      g_ultimoDesligamentoMs = agora;
-      Serial.println(
-          "[SEGURANÇA] Perda de comunicação LoRa (>45s). Bomba DESLIGADA!");
-    }
-    g_estadoBomba = ALERTA_OFFLINE;
+  // 1. PERDA DE SINAL LORA
+  if (agora - g_ultimoPacoteMs > TIMEOUT_LORA_DESLIGA_MS) {
+    if (g_bombaRelatadaOn)
+      Serial.println("[SEGURANÇA] Perda de comunicação LoRa (>45s). Bomba DESLIGADA!");
+    desligarBomba(agora);
     return;
   }
 
-  // 2. CHECAGEM DE SEGURANÇA DE ERRO DE SENSOR
+  // 2. BOIA ELETRÔNICA (corte físico em qualquer modo)
+  if (g_boiaAcionada) {
+    if (g_bombaRelatadaOn)
+      Serial.println("[SEGURANÇA] Boia acionada. Bomba DESLIGADA!");
+    desligarBomba(agora);
+    if (g_erroSensor || g_nivelPct < NIVEL_DESLIGAR_PCT)
+      travar(TRAVA_BOIA, agora,
+             "Boia acionada sem o ultrassônico confirmar nível cheio");
+    return;
+  }
+
+  // 3. ERRO DO SENSOR ULTRASSÔNICO
   if (g_erroSensor) {
-    if (g_bombaRelatadaOn) {
-      acionarRele(false);
-      g_ultimoDesligamentoMs = agora;
-      Serial.println(
-          "[SEGURANÇA] Erro no sensor ultrassônico. Bomba DESLIGADA!");
-    }
-    g_estadoBomba = ALERTA_ERRO_SENSOR;
+    if (g_bombaRelatadaOn)
+      Serial.println("[SEGURANÇA] Erro no sensor ultrassônico. Bomba DESLIGADA!");
+    desligarBomba(agora);
     return;
   }
 
-  // 3. CHECAGEM DE BOIA ELETRÔNICA DE FALLBACK (Prioridade Máxima Física)
-  // Se a boia acionar e o sensor ultrassônico NÃO tiver atingido o nível de desligamento
-  if (g_boiaAcionada && g_nivelPct < NIVEL_DESLIGAR_PCT) {
-    if (g_bombaRelatadaOn || g_estadoBomba != ALERTA_BOIA) {
-      acionarRele(false);
-      g_ultimoDesligamentoMs = agora;
-      g_estadoBomba = ALERTA_BOIA;
-      Serial.println(
-          "[ALERTA CRÍTICO] Boia de fallback acionada sem confirmação do ultrassônico! "
-          "Bomba DESLIGADA e TRAVADA!");
-    }
+  // 4. TRAVA ATIVA (BOIA / ESTAGNADO / TEMPO MÁXIMO): só RESET libera
+  if (g_trava != TRAVA_NENHUMA) {
+    desligarBomba(agora);
     return;
   }
 
-  // Se estiver em estado travado (BOIA, ESTAGNADO, POCO_SECO), não liga nem mesmo em manual
-  if (g_estadoBomba == ALERTA_BOIA || g_estadoBomba == ALERTA_ESTAGNADO ||
-      g_estadoBomba == ALERTA_POCO_SECO) {
-    if (g_bombaRelatadaOn) {
-      acionarRele(false);
-      g_ultimoDesligamentoMs = agora;
-    }
-    return;
-  }
-
-  // 4. CHECAGEM DE PROTEÇÃO CONTRA NÍVEL ESTAGNADO E TEMPO MÁXIMO
+  // 5. PROTEÇÕES COM A BOMBA LIGADA
   if (g_estadoBomba == BOMBA_LIGADA) {
-    // 4.1. Nível estagnado (bomba ligada por X min sem subida mínima de nível)
+    // 5.1. Nível estagnado (bomba ligada por X min sem subida mínima de nível)
     if (agora - g_ultimoCheckVariacaoMs >= (TEMPO_SEM_VARIACAO_MIN * 60000UL)) {
       float subida = g_nivelPct - g_ultimoNivelRef;
       if (subida < NIVEL_VARIACAO_MIN_PCT) {
-        acionarRele(false);
-        g_ultimoDesligamentoMs = agora;
-        g_estadoBomba = ALERTA_ESTAGNADO;
-        Serial.printf("[ALERTA CRÍTICO] Bomba ligada há %d min sem subida de nível "
-                      "(subiu %.1f%%, mínimo %.1f%%). Bomba DESLIGADA e TRAVADA!\n",
-                      TEMPO_SEM_VARIACAO_MIN, subida, NIVEL_VARIACAO_MIN_PCT);
+        Serial.printf("[SEGURANÇA] Nível subiu só %.1f%% em %d min (mínimo "
+                      "%.1f%%).\n",
+                      subida, TEMPO_SEM_VARIACAO_MIN, NIVEL_VARIACAO_MIN_PCT);
+        travar(TRAVA_ESTAGNADO, agora, "Nível estagnado com a bomba ligada");
         return;
-      } else {
-        // Nível subiu normalmente: avança janela de checagem
-        g_ultimoNivelRef = g_nivelPct;
-        g_ultimoCheckVariacaoMs = agora;
       }
+      // Nível subiu normalmente: avança janela de checagem
+      g_ultimoNivelRef = g_nivelPct;
+      g_ultimoCheckVariacaoMs = agora;
     }
 
-    // 4.2. Tempo máximo absoluto (30 min)
-    unsigned long tempoExecucaoMin = (agora - g_inicioBombaLigadaMs) / 60000UL;
-    if (tempoExecucaoMin >= TEMPO_MAX_BOMBA_LIGADA_MIN) {
-      acionarRele(false);
-      g_ultimoDesligamentoMs = agora;
-      g_estadoBomba = ALERTA_POCO_SECO;
-      Serial.println("[ALERTA] Tempo máximo de acionamento excedido (30min). "
-                     "Bomba desligada por segurança!");
+    // 5.2. Tempo máximo absoluto de bomba ligada
+    if (agora - g_inicioBombaLigadaMs >= (TEMPO_MAX_BOMBA_LIGADA_MIN * 60000UL)) {
+      travar(TRAVA_TEMPO_MAX, agora, "Tempo máximo de bomba ligada excedido");
       return;
     }
   }
 
-  // Restabelece de alertas transitórios caso sinal volte
-  if (g_estadoBomba == ALERTA_OFFLINE || g_estadoBomba == ALERTA_ERRO_SENSOR) {
-    g_estadoBomba = BOMBA_DESLIGADA;
-  }
-
-  // 5. MODO MANUAL (Comando via Dashboard/MQTT)
-  if (g_modoManual == 1) { // FORÇAR ON
-    if (g_estadoBomba != BOMBA_LIGADA) {
-      acionarRele(true);
-      g_inicioBombaLigadaMs = agora;
-      g_ultimoNivelRef = g_nivelPct;
-      g_ultimoCheckVariacaoMs = agora;
-      g_estadoBomba = BOMBA_LIGADA;
-      Serial.println("[MANUAL] Bomba LIGADA forcadamente via Dashboard!");
-    }
+  // 6. MODO MANUAL (Comando via Dashboard/MQTT)
+  if (g_modoManual == MODO_DESLIGAR) {
+    if (g_bombaRelatadaOn)
+      Serial.println("[MANUAL] Bomba DESLIGADA via Dashboard (FORÇAR OFF).");
+    desligarBomba(agora);
     return;
-  } 
-  else if (g_modoManual == 2) { // FORÇAR OFF
-    if (g_estadoBomba != BOMBA_DESLIGADA) {
-      acionarRele(false);
-      g_ultimoDesligamentoMs = agora;
-      g_estadoBomba = BOMBA_DESLIGADA;
-      Serial.println("[MANUAL] Bomba DESLIGADA forcadamente via Dashboard!");
-    }
+  }
+  if (g_modoManual == MODO_LIGAR) {
+    if (g_estadoBomba != BOMBA_LIGADA)
+      ligarBomba(agora, "[MANUAL] Bomba LIGADA via Dashboard (FORÇAR ON).");
     return;
   }
 
-  // 6. LÓGICA DE HISTERESE AUTOMÁTICA
-  // A. CONDIÇÃO PARA LIGAR (Nível <= NIVEL_LIGAR_PCT)
-  if (g_nivelPct <= NIVEL_LIGAR_PCT) {
-    if (g_estadoBomba == BOMBA_DESLIGADA) {
-      if (agora - g_ultimoDesligamentoMs >= TEMPO_MIN_PAUSA_BOMBA_MS) {
-        acionarRele(true);
-        g_inicioBombaLigadaMs = agora;
-        g_ultimoNivelRef = g_nivelPct;
-        g_ultimoCheckVariacaoMs = agora;
-        g_estadoBomba = BOMBA_LIGADA;
-        Serial.printf(
-            "[AUTOMAÇÃO] Nível baixo (%.1f%% <= %.1f%%). Bomba LIGADA!\n",
-            g_nivelPct, NIVEL_LIGAR_PCT);
-      } else {
-        g_estadoBomba = PAUSA_ANTI_CICLO;
-      }
-    } else if (g_estadoBomba == PAUSA_ANTI_CICLO) {
-      if (agora - g_ultimoDesligamentoMs >= TEMPO_MIN_PAUSA_BOMBA_MS) {
-        acionarRele(true);
-        g_inicioBombaLigadaMs = agora;
-        g_ultimoNivelRef = g_nivelPct;
-        g_ultimoCheckVariacaoMs = agora;
-        g_estadoBomba = BOMBA_LIGADA;
-        Serial.println("[AUTOMAÇÃO] Fim da pausa anti-ciclo. Bomba LIGADA!");
-      }
-    }
-  }
-
-  // B. CONDIÇÃO PARA DESLIGAR (Nível >= NIVEL_DESLIGAR_PCT)
+  // 7. LÓGICA DE HISTERESE AUTOMÁTICA
   if (g_nivelPct >= NIVEL_DESLIGAR_PCT) {
-    if (g_bombaRelatadaOn || g_estadoBomba == BOMBA_LIGADA) {
-      acionarRele(false);
-      g_ultimoDesligamentoMs = agora;
-      g_estadoBomba = BOMBA_DESLIGADA;
-      Serial.printf(
-          "[AUTOMAÇÃO] Nível atingido (%.1f%% >= %.1f%%). Bomba DESLIGADA!\n",
-          g_nivelPct, NIVEL_DESLIGAR_PCT);
-    } else if (g_estadoBomba != BOMBA_DESLIGADA &&
-               g_estadoBomba != ALERTA_POCO_SECO &&
-               g_estadoBomba != ALERTA_BOIA &&
-               g_estadoBomba != ALERTA_ESTAGNADO) {
-      g_estadoBomba = BOMBA_DESLIGADA;
-    }
+    if (g_bombaRelatadaOn)
+      Serial.printf("[AUTOMAÇÃO] Nível atingido (%.1f%% >= %.1f%%). Bomba DESLIGADA!\n",
+                    g_nivelPct, NIVEL_DESLIGAR_PCT);
+    desligarBomba(agora);
+  } else if (g_nivelPct <= NIVEL_LIGAR_PCT) {
+    if (g_estadoBomba != BOMBA_LIGADA)
+      ligarBomba(agora, "[AUTOMAÇÃO] Nível baixo. Bomba LIGADA!");
+  } else if (g_estadoBomba == PAUSA_ANTI_CICLO) {
+    // Nível voltou para a faixa intermediária: cancela o pedido de ligar.
+    g_estadoBomba = BOMBA_DESLIGADA;
   }
 }
 
@@ -481,6 +448,28 @@ void setup() {
   // Inicializa Pino do Relé
   pinMode(PINO_RELE_BOMBA, OUTPUT);
   acionarRele(false); // Garante bomba desligada ao ligar o ESP32
+
+  // Restaura trava de segurança salva (sobrevive a reinícios do receptor)
+  prefs.begin("hidrolink", false);
+  uint8_t travaSalva = prefs.getUChar("trava", TRAVA_NENHUMA);
+  g_trava = (travaSalva <= TRAVA_TEMPO_MAX) ? (Trava)travaSalva : TRAVA_NENHUMA;
+  if (g_trava != TRAVA_NENHUMA) {
+    Serial.printf("[TRAVA] Trava %s restaurada da memória. Use RESET no "
+                  "Dashboard para liberar.\n",
+                  codigoTrava(g_trava));
+  }
+
+  // Boot do RX (nonce dos ACKs) e referência anti-replay salva
+  g_rxBoot = prefs.getUInt("rx_boot", 0) + 1;
+  prefs.putUInt("rx_boot", g_rxBoot);
+  uint64_t ref = prefs.getULong64("ult_ref", 0);
+  if (ref != 0) {
+    g_boot = (uint32_t)(ref >> 32);
+    g_seq = g_seqSalvo = (uint32_t)ref;
+    g_temReferencia = true;
+    Serial.printf("[RX] Referência anti-replay restaurada (boot %lu seq %lu).\n",
+                  (unsigned long)g_boot, (unsigned long)g_seq);
+  }
 
   // Inicialização do Display OLED (Igual ao Transmissor)
   if (OLED_RST > 0) {
@@ -521,24 +510,20 @@ void setup() {
   }
 
   LoRa.setSyncWord(LORA_SYNC_WORD);
-  LoRa.setSpreadingFactor(9);
-  LoRa.setSignalBandwidth(125E3);
+  LoRa.setSpreadingFactor(LORA_SPREADING_FACTOR);
+  LoRa.setSignalBandwidth(LORA_BANDWIDTH);
+  LoRa.setTxPower(LORA_TX_POWER_DBM); // ACK com a mesma potência do TX
 
   Serial.println("[HIDROLINK RX] Receptor e Controlador de Bomba Pronto.");
 }
 
 void loop() {
-  // Leitura de pacotes LoRa recebidos
-  int tamanhoPacote = LoRa.parsePacket();
-  bool recebeuPacote = false;
-  if (tamanhoPacote) {
-    String pacote = "";
-    while (LoRa.available()) {
-      pacote += (char)LoRa.read();
-    }
-    processarPacote(pacote);
-    recebeuPacote = true;
-  }
+  // Leitura de pacotes LoRa recebidos (quadro binário AES-GCM)
+  uint8_t quadro[LORA_QUADRO_MAX];
+  size_t tamanho = lerQuadroLoRa(quadro, sizeof quadro);
+  bool recebeuPacote = tamanho > 0;
+  if (recebeuPacote)
+    processarQuadro(quadro, tamanho);
 
   // Executa máquina de automação da bomba
   executarControleBomba();
@@ -547,9 +532,7 @@ void loop() {
   static unsigned long ultimaAtualizacaoTela = 0;
   if (recebeuPacote || millis() - ultimaAtualizacaoTela >= 2000) {
     ultimaAtualizacaoTela = millis();
-    bool online = g_primeiroPacote &&
-                  (millis() - g_ultimoPacoteMs < TIMEOUT_LORA_DESLIGA_MS);
-    atualizarTela(online);
+    atualizarTela(linkLoRaAtivo());
   }
 
   delay(200);
