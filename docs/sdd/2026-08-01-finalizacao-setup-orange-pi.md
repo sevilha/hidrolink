@@ -50,3 +50,13 @@ O sistema ainda precisa ser implantado fisicamente e testado de ponta a ponta. A
 
 ## Notas de IA
 - Prompt/requisição original: /specify use o doc.md para especificar os proximos passos, crie as specs para rodarmos depois o que for codigo
+
+## Atualização (2026-12-27)
+
+Correções em relação ao texto original, que continua acima como registro:
+
+- **Node-RED** não foi adicionado ao `docker-compose.yml`; os critérios de aceite dele seguem em aberto.
+- **IP do Orange Pi:** o `secrets.h` de exemplo usa `192.168.0.111` (sub-rede `192.168.0.x`), não `192.168.1.111`. Use o IP reservado no seu roteador.
+- **`doc.md`** não existe no repositório; o checklist de referência está no `README.md`.
+- **Teste de integração MQTT:** quem publica no Mosquitto é o **Transmissor** (gateway Wi-Fi), não o Receptor. O teste correto é Transmissor → Mosquitto.
+- **Autenticação MQTT:** o broker agora exige usuário/senha com ACL por componente (`transmissor`, `alarme`, `dashboard`, `admin`). Um Node-RED futuro precisará de um usuário próprio na ACL (`server/mosquitto/config/acl`).
